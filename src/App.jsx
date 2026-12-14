@@ -423,7 +423,12 @@ const EXEMPT_EXCUSE_REASONS = ['출장', '휴가', '교육', '제외', '가입�
 // 주 단위 벌칙 계산: 월~목 4일이 모두 독서일이고 이미 다 지난 "완결된 주"에서,
 // 4일간 출석 환산 합계가 1일 미만(= 30분 이상 출석이 하나도 없고, 15~29분 출석도 2회 미만)인 멤버만 그 주의 벌칙 대상이 됨.
 // (15~29분 출석은 0.5일로 환산되므로, 그런 날이 2번이면 1일로 합산되어 벌칙에서 제외됨)
-const computeWeeklyPenalties = (sessions, checkins, calendarDays, members, absenceExcuses = []) => {
+// 관리자가 설정 탭에서 지정한 "벌칙 제외 주" (settings 테이블 'penaltyExemptWeeks' 값, 그 주 월요일 날짜 배열 JSON)
+const parsePenaltyExemptWeeks = (settings) => {
+  const raw = settings.find((s) => s.key === 'penaltyExemptWeeks')?.value;
+  try { const arr = raw ? JSON.parse(raw) : []; return Array.isArray(arr) ? arr : []; } catch (e) { return []; }
+};
+const computeWeeklyPenalties = (sessions, checkins, calendarDays, members, absenceExcuses = [], exemptWeeks = []) => {
   const now = new Date();
   // 세션 레코드가 우연히 생성 안 된 날이 있어도 결석으로 정확히 판정되도록, calendarDays에 지정된 '독서일' 날짜를 기준으로 주를 구성
   const readingDates = calendarDays.filter((d) => d.type === '독서일').map((d) => d.date);
@@ -436,6 +441,7 @@ const computeWeeklyPenalties = (sessions, checkins, calendarDays, members, absen
   return Object.entries(byWeek)
     .filter(([wk, dateSet]) => {
       if (dateSet.size !== 4) return false; // 월~목 4일이 전부 독서일로 지정된 "정상 주"만
+      if (exemptWeeks.includes(wk)) return false; // 관리자가 지정한 벌칙 제외 주
       if (!weekQualifiesForPenalty(wk, calendarDays)) return false;
       const thuCutoff = new Date(`${wk}T00:00:00`); thuCutoff.setDate(thuCutoff.getDate() + 3); thuCutoff.setHours(13, 0, 0, 0); // 그 주 목요일 13:00
       return now >= thuCutoff; // 목요일 13시 이후에만 벌칙 확정 (그 전엔 진행 중인 주로 보류)
@@ -731,7 +737,7 @@ function ToggleRow({ label, desc, on, onChange, disabled }) {
 
 // ☀️ 오늘의 책스초코 - 로그인한 회원에게 오늘 챙길 것들을 한 카드로
 function TodaySummaryCard({ me, data, memberStat, showPraise, setTab }) {
-  const { sessions, checkins, calendarDays, absenceExcuses, bookShares, penaltyCompletions, duesPayments, dinnerCollections } = data;
+  const { sessions, checkins, calendarDays, absenceExcuses, bookShares, penaltyCompletions, duesPayments, dinnerCollections, penaltyExemptWeeks = [] } = data;
   const today = todayStr();
   const now = new Date();
   const dateLabel = `${now.getMonth() + 1}월 ${now.getDate()}일 (${'일월화수목금토'[now.getDay()]})`;
@@ -785,7 +791,7 @@ function TodaySummaryCard({ me, data, memberStat, showPraise, setTab }) {
 
   // 5) 내 벌칙 (완료 확정 전)
   const mine = [];
-  computeWeeklyPenalties(sessions, checkins, calendarDays, [me], absenceExcuses).forEach((w) => w.results.forEach((r) => {
+  computeWeeklyPenalties(sessions, checkins, calendarDays, [me], absenceExcuses, penaltyExemptWeeks).forEach((w) => w.results.forEach((r) => {
     if (!r.missedAll) return;
     const comp = penaltyCompletions.find((p) => p.session_id === w.weekKey && p.member_id === me.id);
     if (!comp?.confirmed) mine.push(comp);
@@ -1526,6 +1532,8 @@ export default function App() {
 
   const penaltyRule = settings.find((s) => s.key === 'penaltyRule')?.value || '';
   const setPenaltyRule = async (v) => { await upsertRow('settings', { key: 'penaltyRule', value: v }, 'key'); reload(['settings']); };
+  const penaltyExemptWeeks = useMemo(() => parsePenaltyExemptWeeks(settings), [settings]);
+  const setPenaltyExemptWeeks = async (weeks) => { await upsertRow('settings', { key: 'penaltyExemptWeeks', value: JSON.stringify([...new Set(weeks)].sort()) }, 'key'); reload(['settings']); };
   // 화면 효과(꽃가루/비/눈) 수동 설정 — 'auto'면 날씨·생일에 따라 자동 결정, 그 외엔 간사가 고른 값을 그대로 씀
   const weatherOverride = settings.find((s) => s.key === 'weatherOverride')?.value || 'auto';
   const setWeatherOverride = async (v) => { await upsertRow('settings', { key: 'weatherOverride', value: v }, 'key'); reload(['settings']); };
@@ -1636,8 +1644,8 @@ export default function App() {
   // 분기 결산·칭찬 포인트 계산에 쓰는 데이터 묶음
   const reportData = useMemo(() => ({
     members: sortedMembers, sessions, checkins, absenceExcuses, calendarDays, bookTowerEntries, bookShares, photos, praises, penaltyCompletions,
-    duesPayments, dinnerCollections,
-  }), [sortedMembers, sessions, checkins, absenceExcuses, calendarDays, bookTowerEntries, bookShares, photos, praises, penaltyCompletions, duesPayments, dinnerCollections]);
+    duesPayments, dinnerCollections, penaltyExemptWeeks,
+  }), [sortedMembers, sessions, checkins, absenceExcuses, calendarDays, bookTowerEntries, bookShares, photos, praises, penaltyCompletions, duesPayments, dinnerCollections, penaltyExemptWeeks]);
   const memberStats = useMemo(() => computeMemberStats(reportData), [reportData]);
   // 공지 탭에 띄울 분기 결산 = 바로 지난 분기 (분기가 끝난 뒤 30일 동안만)
   const noticeQuarterReport = useMemo(() => {
@@ -2101,10 +2109,10 @@ export default function App() {
         {tab === 'photos' && <GalleryScreen section="photos" photos={photos} currentMember={currentMember} canManage={canManageUsers} reload={reload} members={members} sessions={sessions} checkins={checkins} requestDelete={requestDelete} showToast={showToast} bookShares={bookShares} bookTowerEntries={bookTowerEntries} />}
         {tab === 'gallery' && <GalleryScreen section="library" photos={photos} currentMember={currentMember} canManage={canManageUsers} reload={reload} members={members} sessions={sessions} checkins={checkins} requestDelete={requestDelete} showToast={showToast} bookShares={bookShares} bookTowerEntries={bookTowerEntries} notify={notify} confirmMatch={confirmMatch} declineRequest={declineRequest} undeclineRequest={undeclineRequest} pendingShareId={pendingShareId} clearPendingShareId={() => setPendingShareId(null)} pendingQuickPageEntryId={pendingQuickPageEntryId} clearPendingQuickPageEntryId={() => setPendingQuickPageEntryId(null)} />}
         {tab === 'qr' && <QrScreen members={sortedMembers} currentMember={currentMember} sessions={sessions} checkins={checkins} canManage={canManageUsers} canManageAttendance={canManageAttendance} calendarDays={calendarDays} reload={reload} absenceExcuses={absenceExcuses} meetingLocations={meetingLocations} onCheckedOut={openMyTowerAfterCheckout} />}
-        {tab === 'dashboard' && <DashboardScreen members={sortedMembers} sessions={sessions} checkins={checkins} penaltyRule={penaltyRule} penaltyCompletions={penaltyCompletions} canManage={canManageUsers} calendarDays={calendarDays} reload={reload} absenceExcuses={absenceExcuses} currentMember={currentMember} />}
+        {tab === 'dashboard' && <DashboardScreen members={sortedMembers} sessions={sessions} checkins={checkins} penaltyRule={penaltyRule} penaltyExemptWeeks={penaltyExemptWeeks} penaltyCompletions={penaltyCompletions} canManage={canManageUsers} calendarDays={calendarDays} reload={reload} absenceExcuses={absenceExcuses} currentMember={currentMember} />}
         {tab === 'users' && <UsersScreen members={members} sortedMembers={sortedMembers} currentUserId={currentUserId} setIdentity={setIdentity} canManage={canManageUsers} notices={notices} sessions={sessions} checkins={checkins} reload={reload} requestDelete={requestDelete} showToast={showToast} membershipApplications={membershipApplications} membershipVotes={membershipVotes} showApplyForm={showApplyForm} setShowApplyForm={setShowApplyForm} praiseOn={features.praise} memberStats={memberStats} praises={praises} />}
         {tab === 'treasury' && canManageUsers && <TreasuryScreen members={sortedMembers} duesPayments={duesPayments} expenses={expenses} dinnerCollections={dinnerCollections} currentMember={currentMember} reload={reload} requestDelete={requestDelete} showToast={showToast} />}
-        {tab === 'admin' && canManageAttendance && <AdminScreen members={sortedMembers} sessions={sessions} checkins={checkins} penaltyRule={penaltyRule} setPenaltyRule={setPenaltyRule} penaltyCompletions={penaltyCompletions} reload={reload} calendarDays={calendarDays} absenceExcuses={absenceExcuses} requestDelete={requestDelete} currentMember={currentMember} weatherOverride={weatherOverride} setWeatherOverride={setWeatherOverride} features={features} saveFeatures={saveFeatures} reportData={reportData} showToast={showToast} />}
+        {tab === 'admin' && canManageAttendance && <AdminScreen members={sortedMembers} sessions={sessions} checkins={checkins} penaltyRule={penaltyRule} setPenaltyRule={setPenaltyRule} penaltyExemptWeeks={penaltyExemptWeeks} setPenaltyExemptWeeks={setPenaltyExemptWeeks} penaltyCompletions={penaltyCompletions} reload={reload} calendarDays={calendarDays} absenceExcuses={absenceExcuses} requestDelete={requestDelete} currentMember={currentMember} weatherOverride={weatherOverride} setWeatherOverride={setWeatherOverride} features={features} saveFeatures={saveFeatures} reportData={reportData} showToast={showToast} />}
       </div>
     </div>
   );
@@ -4243,7 +4251,7 @@ function QrScreen({ members, currentMember, sessions, checkins, canManage, canMa
 }
 
 /* ---------------- 대시보드 ---------------- */
-function DashboardScreen({ members, sessions, checkins, penaltyRule, penaltyCompletions, canManage, calendarDays, reload, absenceExcuses, currentMember }) {
+function DashboardScreen({ members, sessions, checkins, penaltyRule, penaltyExemptWeeks = [], penaltyCompletions, canManage, calendarDays, reload, absenceExcuses, currentMember }) {
   const isLoggedIn = !!currentMember;
   const [cursor, setCursor] = useState(new Date());
   const [viewMode, setViewMode] = useState('month');
@@ -4398,7 +4406,7 @@ function DashboardScreen({ members, sessions, checkins, penaltyRule, penaltyComp
     return { mk, rate: totalDenom > 0 ? Math.round((totalPresent / totalDenom) * 100) : 0, hasData: totalDaysM > 0, perMember };
   });
 
-  const weeklyPenalties = computeWeeklyPenalties(sessions, checkins, calendarDays, members, absenceExcuses);
+  const weeklyPenalties = computeWeeklyPenalties(sessions, checkins, calendarDays, members, absenceExcuses, penaltyExemptWeeks);
   const isWeekCompleted = (wk, memberId) => penaltyCompletions.some((p) => p.session_id === wk && p.member_id === memberId && p.confirmed);
   const penaltyByMember = {};
   members.forEach((m) => { penaltyByMember[m.id] = { pending: 0 }; });
@@ -4428,7 +4436,7 @@ function DashboardScreen({ members, sessions, checkins, penaltyRule, penaltyComp
   const thisWeekSessionsSoFar = [...sessions]
     .filter((s) => isMonToThu(s.date) && weekKeyOf(s.date) === thisWeekKey && s.date <= todayStr())
     .sort((a, b) => a.date.localeCompare(b.date));
-  const thisWeekQualifies = weekQualifiesForPenalty(todayStr(), calendarDays);
+  const thisWeekQualifies = weekQualifiesForPenalty(todayStr(), calendarDays) && !penaltyExemptWeeks.includes(thisWeekKey); // 벌칙 제외 주면 경고도 안 띄움
   const todayDow = new Date(`${todayStr()}T00:00:00`).getDay(); // 0=일 1=월 2=화 3=수 4=목
   const warningMemberIds = new Set();
   if (thisWeekQualifies && todayDow >= 3 && thisWeekSessionsSoFar.length > 0) {
@@ -5817,7 +5825,7 @@ function TreasuryScreen({ members, duesPayments, expenses, dinnerCollections, cu
   );
 }
 
-function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule, penaltyCompletions, reload, calendarDays, absenceExcuses, requestDelete, currentMember, weatherOverride, setWeatherOverride, features, saveFeatures, reportData, showToast }) {
+function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule, penaltyExemptWeeks = [], setPenaltyExemptWeeks, penaltyCompletions, reload, calendarDays, absenceExcuses, requestDelete, currentMember, weatherOverride, setWeatherOverride, features, saveFeatures, reportData, showToast }) {
   // 기능 설정은 간사 전용 (간사가 아직 없으면 운영진 누구나)
   const canEditFeatures = currentMember?.role === '간사' || !members.some((m) => m.role === '간사');
   const [date, setDate] = useState(todayStr());
@@ -5942,7 +5950,13 @@ function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule,
   const updateCheckin = async (id, field, timeVal) => { if (!timeVal) return; await updateRow('checkins', 'id', id, { [field]: new Date(`${date}T${timeVal}`).toISOString() }); await reload(['checkins']); };
   const removeCheckin = async (id) => { await deleteRow('checkins', 'id', id); await reload(['checkins']); };
   const saveRule = () => { setPenaltyRule(ruleInput.trim()); setEditingRule(false); };
-  const weeklyPenalties = computeWeeklyPenalties(sessions, checkins, calendarDays, members, absenceExcuses);
+  // 벌칙 제외 주: 날짜 하나를 고르면 그 날짜가 속한 주(월요일 기준)를 통째로 벌칙 계산에서 뺌
+  const [exemptPick, setExemptPick] = useState('');
+  const lastWeekKey = (() => { const d = getMonday(todayStr()); d.setDate(d.getDate() - 7); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; })();
+  const weekRangeLabel = (wk) => { const e = new Date(`${wk}T00:00:00`); e.setDate(e.getDate() + 6); return `${fmtDate(wk)} ~ ${fmtDate(`${e.getFullYear()}-${pad(e.getMonth() + 1)}-${pad(e.getDate())}`)} (${monthWeekLabelOf(wk)})`; };
+  const addExemptWeek = (dateStr) => { if (!dateStr) return; const wk = weekKeyOf(dateStr); if (penaltyExemptWeeks.includes(wk)) return; setPenaltyExemptWeeks([...penaltyExemptWeeks, wk]); setExemptPick(''); };
+  const removeExemptWeek = (wk) => setPenaltyExemptWeeks(penaltyExemptWeeks.filter((w) => w !== wk));
+  const weeklyPenalties = computeWeeklyPenalties(sessions, checkins, calendarDays, members, absenceExcuses, penaltyExemptWeeks);
   const addExcuse = async (memberId, reason) => {
     const existing = absenceExcuses.find((e) => e.date === date && e.member_id === memberId);
     if (existing) await deleteRow('absence_excuses', 'id', existing.id);
@@ -6086,6 +6100,25 @@ function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule,
             <div className="flex gap-2"><PrimaryBtn onClick={saveRule} icon={Check}>저장</PrimaryBtn><GhostBtn onClick={() => setEditingRule(false)} icon={X}>취소</GhostBtn></div>
           </div>
         ) : <p className="text-sm mb-3" style={{ color: penaltyRule ? NEUTRAL_TEXT : MUTE }}>{penaltyRule || '아직 벌칙 규정이 설정되지 않았어요.'}</p>}
+        <div className="mb-3 pt-2.5" style={{ borderTop: `1px solid ${ROW_LINE}` }}>
+          <div className="text-xs font-semibold mb-1" style={{ color: INK }}>벌칙 제외 주</div>
+          <p className="text-[11px] mb-2" style={{ color: MUTE }}>지정한 주는 모든 회원의 벌칙 계산에서 빠져요. 날짜를 하나 고르면 그 날짜가 속한 주(월~일)가 통째로 제외돼요.</p>
+          <div className="flex items-center gap-1.5 flex-wrap mb-2">
+            <input type="date" value={exemptPick} onChange={(e) => setExemptPick(e.target.value)} className="rounded-xl border px-2.5 py-1.5 text-xs outline-none" style={inputStyle} aria-label="제외할 주의 날짜" />
+            <button onClick={() => addExemptWeek(exemptPick)} disabled={!exemptPick} className="text-xs rounded-full px-3 py-1.5 font-semibold" style={{ background: BTN_BG, color: BTN_TEXT, opacity: exemptPick ? 1 : 0.4 }}>주 제외 추가</button>
+            {!penaltyExemptWeeks.includes(lastWeekKey) && <button onClick={() => addExemptWeek(lastWeekKey)} className="text-xs rounded-full px-3 py-1.5 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>지난주 제외</button>}
+          </div>
+          {penaltyExemptWeeks.length === 0 ? <p className="text-[11px]" style={{ color: MUTE }}>지정된 제외 주가 없어요.</p> : (
+            <div className="flex flex-wrap gap-1.5">
+              {[...penaltyExemptWeeks].sort().reverse().map((wk) => (
+                <span key={wk} className="inline-flex items-center gap-1 rounded-full pl-2.5 pr-1 py-1 text-[11px]" style={{ background: '#3A2213', color: '#F0A87C' }}>
+                  {weekRangeLabel(wk)}
+                  <button onClick={() => removeExemptWeek(wk)} className="p-0.5" aria-label="제외 해제"><X size={11} /></button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
         <div className="space-y-3" style={{ borderTop: `1px solid ${ROW_LINE}`, paddingTop: 10 }}>
           {weeksWithTargets.length === 0 && <p className="text-sm" style={{ color: MUTE }}>4일 모두 결석한 벌칙 대상이 없어요.</p>}
           {weeksWithTargets.map((w) => {
