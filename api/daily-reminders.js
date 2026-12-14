@@ -63,7 +63,10 @@ export default async function handler(req, res) {
         const monday = ymdUTC(new Date(Date.parse(`${today}T00:00:00Z`) - 4 * DAY));
         const dates = [0, 1, 2, 3].map((i) => ymdUTC(new Date(Date.parse(`${monday}T00:00:00Z`) + i * DAY)));
         const cal = (await sb(env, 'GET', `calendar_days?date=in.(${dates.join(',')})&type=eq.${encodeURIComponent('독서일')}&select=date`)) || [];
-        if (new Set(cal.map((c) => c.date)).size === 4) {
+        // 관리자가 설정 탭에서 '벌칙 제외 주'로 지정한 주면 알림 안 보냄
+        let exemptWeeks = [];
+        try { const ex = await sb(env, 'GET', 'settings?key=eq.penaltyExemptWeeks&select=value'); exemptWeeks = ex?.[0]?.value ? JSON.parse(ex[0].value) : []; } catch (e) { exemptWeeks = []; }
+        if (!exemptWeeks.includes(monday) && new Set(cal.map((c) => c.date)).size === 4) {
           const sessions = (await sb(env, 'GET', `sessions?date=in.(${dates.join(',')})&select=id,date`)) || [];
           const checkins = sessions.length ? ((await sb(env, 'GET', `checkins?session_id=in.(${sessions.map((s) => `"${s.id}"`).join(',')})&select=session_id,member_id,check_in_at,check_out_at`)) || []) : [];
           const excuses = (await sb(env, 'GET', `absence_excuses?date=in.(${dates.join(',')})&select=date,member_id,reason`)) || [];
