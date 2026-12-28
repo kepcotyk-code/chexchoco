@@ -2082,7 +2082,7 @@ export default function App() {
         )}
 
         {toast && (
-          <div key={toast.key} className="fixed left-1/2 z-[60] px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg"
+          <div key={toast.key} className="fixed left-1/2 z-[60] px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg whitespace-pre-line text-center"
             style={{ bottom: 24, transform: 'translateX(-50%)', background: toast.kind === 'error' ? '#3A2213' : '#12302C', color: toast.kind === 'error' ? '#F0A87C' : '#7FDCCF' }}>
             {toast.message}
           </div>
@@ -2691,7 +2691,7 @@ function GalleryScreen({ section = 'both', photos, currentMember, canManage, rel
       if (ownerId && ownerId !== currentMember.id) await notify(ownerId, `${currentMember.name}님이 [${share.book_title}] 대여 신청을 회수했어요.`, 'tab:gallery');
       setViewingShareId(null);
       await reload(['book_shares', 'notifications']);
-      showToast?.('대여 신청을 회수했어요. 책 주인에게도 알렸어요.', 'success');
+      showToast?.('대여 신청을 회수했어요.\n소유자분께도 취소 알림을 전송했어요.', 'success');
     } finally {
       setCancelingShareIds((prev) => { const next = new Set(prev); next.delete(share.id); return next; });
     }
