@@ -2661,6 +2661,22 @@ function GalleryScreen({ section = 'both', photos, currentMember, canManage, rel
     const r = parseInt(c.substr(0, 2), 16), g = parseInt(c.substr(2, 2), 16), b = parseInt(c.substr(4, 2), 16);
     return (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.5;
   };
+  // 대여자의 "반납하기" — 책을 돌려줬다고 소유자에게 알림. 실제 반납 완료(책탑 추가 등)는 지금처럼 소유자가 '반납 완료 처리'로 확정
+  // return_requested_at 칸이 아직 없으면(SQL 미실행) 알림만 보내고 넘어감
+  const [returnRequestingIds, setReturnRequestingIds] = useState(() => new Set());
+  const requestReturn = async (share) => {
+    if (!currentMember || share.status !== 'matched' || shareBorrowerId(share) !== currentMember.id || returnRequestingIds.has(share.id)) return;
+    setReturnRequestingIds((prev) => new Set(prev).add(share.id));
+    try {
+      try { await updateRow('book_shares', 'id', share.id, { return_requested_at: new Date().toISOString() }); } catch (e) { /* 칸 미생성 시 알림만 */ }
+      const ownerId = shareOwnerId(share);
+      if (ownerId && ownerId !== currentMember.id) await notify(ownerId, `${currentMember.name}님이 [${share.book_title}]을(를) 반납했어요. 책을 받으셨다면 '반납 완료 처리'를 눌러주세요.`, share.id);
+      await reload(['book_shares', 'notifications']);
+      showToast?.('반납 사실을 소유자분께 알렸어요.\n소유자가 확인하면 반납이 완료돼요.', 'success');
+    } finally {
+      setReturnRequestingIds((prev) => { const next = new Set(prev); next.delete(share.id); return next; });
+    }
+  };
   const confirmReturn = async (share) => {
     const borrowerId = shareBorrowerId(share);
     const today = todayStr();
@@ -3473,6 +3489,12 @@ function GalleryScreen({ section = 'both', photos, currentMember, canManage, rel
                     </div>
                   )}
                   {viewingShare.status === 'returned' && <div className="text-xs" style={{ color: '#7FDCCF' }}>✓ 반납완료 · {fmtDate(viewingShare.returned_at)}</div>}
+                  {viewingShare.status === 'matched' && viewingShare.return_requested_at && (
+                    <div className="text-xs" style={{ color: '#EFC94C' }}>📦 대여자가 {fmtDate(String(viewingShare.return_requested_at).slice(0, 10))}에 반납했다고 알렸어요{isOwner ? ' · 책을 받으셨다면 반납 완료 처리해주세요' : ' · 소유자 확인 대기 중'}</div>
+                  )}
+                  {viewingShare.status === 'matched' && currentMember?.id === borrowerId && !isOwner && !viewingShare.return_requested_at && (
+                    <PrimaryBtn onClick={() => { if (window.confirm('책을 돌려드렸나요? 소유자분께 반납 알림을 보낼게요.')) requestReturn(viewingShare); }} icon={Check}>{returnRequestingIds.has(viewingShare.id) ? '알리는 중…' : '반납하기'}</PrimaryBtn>
+                  )}
                   {viewingShare.status === 'matched' && (isOwner || canManage) && (
                     <PrimaryBtn onClick={() => { confirmReturn(viewingShare); setViewingShareId(null); }} icon={Check}>반납 완료 처리</PrimaryBtn>
                   )}
