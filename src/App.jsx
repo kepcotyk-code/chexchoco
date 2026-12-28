@@ -1464,7 +1464,18 @@ export default function App() {
   const notify = async (memberId, message, linkId) => {
     await insertRow('notifications', { id: uid('nt'), member_id: memberId, message, link_id: linkId, created_at: new Date().toISOString() });
   };
+  // 신청자가 이미 회수(취소)한 요청인지 서버에서 최신 상태로 확인 — 화면이 오래돼 수락 버튼이 남아 있어도 수락·거절이 안 되게
+  const isShareStillRequested = async (share) => {
+    try {
+      const { data, error } = await supabase.from('book_shares').select('status,matched_by,posted_by').eq('id', share.id).maybeSingle();
+      if (error) return true; // 확인 자체가 실패하면 기존처럼 진행
+      const ok = data && data.status === 'requested' && data.matched_by === share.matched_by && data.posted_by === share.posted_by;
+      if (!ok) { showToast('신청자가 회수한 대여 신청이에요.', 'error'); await reload(['book_shares', 'notifications']); }
+      return !!ok;
+    } catch (e) { return true; }
+  };
   const confirmMatch = async (share) => {
+    if (!(await isShareStillRequested(share))) return;
     const today = todayStr();
     const due = new Date(); due.setDate(due.getDate() + 14);
     const dueStr = `${due.getFullYear()}-${pad(due.getMonth() + 1)}-${pad(due.getDate())}`;
@@ -1474,6 +1485,7 @@ export default function App() {
   };
   // 거절 — 주인이 이 요청을 거절함. status만 'declined'로 바꾸고 posted_by/matched_by는 그대로 둬서, 잘못 눌렀을 때 되돌릴 수 있게 함
   const declineRequest = async (share) => {
+    if (!(await isShareStillRequested(share))) return;
     await updateRow('book_shares', 'id', share.id, { status: 'declined' });
     await notify(shareBorrowerId(share), `[${share.book_title}] 대여요청이 거절됐어요.`, share.id);
     await reload(['book_shares', 'notifications']);
@@ -1595,6 +1607,7 @@ export default function App() {
         if (!n) return;
         setNotifications((prev) => (prev.some((x) => x.id === n.id) ? prev : [...prev, n]));
         showToast(`🔔 ${n.message}`);
+        reload(['book_shares']); // 대여 신청·회수 알림이면 수락/거절 버튼 상태가 바로 맞춰지도록
       })
       .subscribe();
     // 실시간 연결이 막혀 있어도 늦어도 1분 안에는 알림이 보이도록, 화면이 켜져 있을 때 내 알림만 가볍게 다시 확인
@@ -2656,6 +2669,33 @@ function GalleryScreen({ section = 'both', photos, currentMember, canManage, rel
     await notify(borrowerId, `[${share.book_title}] 반납 완료 처리됐어요. 내 책탑에 추가됐어요.`, share.id);
     await reload(['book_shares', 'book_tower_entries', 'notifications']);
   };
+  // 대여 신청 취소 — 빌리려는 사람이 책 주인의 수락 전에 신청을 거둬들임
+  // · 남이 올린 "빌려줄까요?"(offer)에 신청한 경우: 글은 그대로 두고 다시 '신청 가능' 상태로 되돌림
+  // · 내가 올린 "빌려주실 수 있나요?"(request, 북적북적 대여요청 포함): 내 요청 글 자체를 지움
+  const [cancelingShareIds, setCancelingShareIds] = useState(() => new Set());
+  const cancelBorrowRequest = async (share) => {
+    if (!currentMember || share.status !== 'requested' || shareBorrowerId(share) !== currentMember.id || cancelingShareIds.has(share.id)) return;
+    setCancelingShareIds((prev) => new Set(prev).add(share.id));
+    try {
+      const ownerId = shareOwnerId(share);
+      // 소유자가 받아둔 '대여 신청' 알림은 이 책 상세로 연결돼 있어서 알림함에 수락/거절 버튼이 뜸 →
+      // 연결을 서재 탭으로 바꿔 버튼이 다시 안 뜨게 함 (같은 글에 나중에 다른 사람이 신청해도 옛 알림으로 수락되는 일 방지)
+      if (ownerId && ownerId !== currentMember.id) {
+        try { await supabase.from('notifications').update({ link_id: 'tab:gallery' }).eq('member_id', ownerId).eq('link_id', share.id); } catch (e) { /* 알림 정리 실패해도 회수는 진행 */ }
+      }
+      if (share.kind === 'offer') {
+        await updateRow('book_shares', 'id', share.id, { status: 'open', matched_by: null });
+      } else {
+        await deleteRow('book_shares', 'id', share.id);
+      }
+      if (ownerId && ownerId !== currentMember.id) await notify(ownerId, `${currentMember.name}님이 [${share.book_title}] 대여 신청을 회수했어요.`, 'tab:gallery');
+      setViewingShareId(null);
+      await reload(['book_shares', 'notifications']);
+      showToast?.('대여 신청을 회수했어요. 책 주인에게도 알렸어요.', 'success');
+    } finally {
+      setCancelingShareIds((prev) => { const next = new Set(prev); next.delete(share.id); return next; });
+    }
+  };
   const deleteBookShare = async (share) => {
     await deleteRow('book_shares', 'id', share.id);
     setViewingShareId(null);
@@ -3388,7 +3428,12 @@ function GalleryScreen({ section = 'both', photos, currentMember, canManage, rel
                       <GhostBtn onClick={() => requestDelete(() => declineRequest(viewingShare), '이 대여요청을 거절할까요? 나중에 다시 수락할 수 있어요.')}>거절</GhostBtn>
                     </div>
                   ) : (
-                    <p className="text-xs" style={{ color: MUTE }}>책 주인이 확인 후 수락하면 대여가 시작돼요.</p>
+                    <div className="space-y-2">
+                      <p className="text-xs" style={{ color: MUTE }}>책 주인이 확인 후 수락하면 대여가 시작돼요.</p>
+                      {currentMember && shareBorrowerId(viewingShare) === currentMember.id && (
+                        <GhostBtn onClick={() => { if (window.confirm('대여 신청을 취소할까요?')) cancelBorrowRequest(viewingShare); }} icon={X}>신청 취소</GhostBtn>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -3839,6 +3884,15 @@ function GalleryScreen({ section = 'both', photos, currentMember, canManage, rel
                       if (existingShare) {
                         const mine = shareBorrowerId(existingShare) === currentMember.id;
                         const label = existingShare.status === 'matched' ? '대여중' : (mine ? '요청중' : '대여요청됨');
+                        if (mine && existingShare.status === 'requested') {
+                          const canceling = cancelingShareIds.has(existingShare.id);
+                          return (
+                            <span className="inline-flex items-center gap-1 shrink-0">
+                              <span className="text-[11px] rounded-full px-2.5 py-1 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>요청중</span>
+                              <button onClick={() => { if (window.confirm('대여 요청을 취소할까요?')) cancelBorrowRequest(existingShare); }} disabled={canceling} className="text-[11px] rounded-full px-2.5 py-1 font-semibold" style={{ background: '#3A2213', color: '#F0A87C', opacity: canceling ? 0.5 : 1 }}>{canceling ? '취소 중…' : '요청 취소'}</button>
+                            </span>
+                          );
+                        }
                         return <span className="text-[11px] rounded-full px-2.5 py-1 font-semibold shrink-0" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>{label}</span>;
                       }
                       const requesting = borrowRequestingIds.has(t.id);
@@ -6016,7 +6070,7 @@ function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule,
       </Card>
       <Card>
         <div className="text-sm font-semibold mb-1" style={{ color: INK }}>불참 사유 ({fmtDate(date)})</div>
-        <p className="text-xs mb-3" style={{ color: MUTE }}>출장·휴가·교육은 그 날 출석률·벌칙 집계에서 제외돼요. 업무·개인일정은 사전 파악용으로만 기록되고 결석으로 그대로 집계돼요.{isSecretary ? ' [제외]·[가입일]은 간사 전용 — 그 회원의 그 날짜를 집계에서 빼요(가입일은 현황에 ★로 표시).' : ''}</p>
+        <p className="text-xs mb-3" style={{ color: MUTE }}>출장·휴가·교육은 그 날 출석률·벌칙 집계에서 제외돼요. 업무·개인은 사전 파악용으로만 기록되고 결석으로 그대로 집계돼요.{isSecretary ? ' [제외]·[가입]은 간사 전용 — 그 회원의 그 날짜를 집계에서 빼요(가입은 현황에 ★로 표시).' : ''}</p>
         <div className="space-y-2">
           {members.map((m) => {
             const excuse = absenceExcuses.find((e) => e.date === date && e.member_id === m.id);
@@ -6025,7 +6079,7 @@ function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule,
                 <div className="flex items-center gap-2 min-w-0"><Stamp role={m.role} size={24} tilt={0} /><span className="text-sm truncate" style={{ color: INK }}>{m.name}</span></div>
                 {excuse ? (
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-xs rounded-full px-2 py-1" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>{excuse.reason}</span>
+                    <span className="text-xs rounded-full px-2 py-1" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>{excuse.reason === '개인일정' ? '개인' : excuse.reason === '가입일' ? '가입' : excuse.reason}</span>
                     <button onClick={() => removeExcuse(excuse.id)} className="p-1" style={{ color: MUTE }} aria-label="사유 삭제"><X size={14} /></button>
                   </div>
                 ) : (
@@ -6034,9 +6088,9 @@ function AdminScreen({ members, sessions, checkins, penaltyRule, setPenaltyRule,
                     <button onClick={() => addExcuse(m.id, '휴가')} className="text-xs rounded-full px-2.5 py-1 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>휴가</button>
                     <button onClick={() => addExcuse(m.id, '교육')} className="text-xs rounded-full px-2.5 py-1 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>교육</button>
                     <button onClick={() => addExcuse(m.id, '업무')} className="text-xs rounded-full px-2.5 py-1 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>업무</button>
-                    <button onClick={() => addExcuse(m.id, '개인일정')} className="text-xs rounded-full px-2.5 py-1 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>개인일정</button>
+                    <button onClick={() => addExcuse(m.id, '개인일정')} className="text-xs rounded-full px-2.5 py-1 font-semibold" style={{ background: NEUTRAL_BG, color: NEUTRAL_TEXT }}>개인</button>
                     {isSecretary && <button onClick={() => addExcuse(m.id, '제외')} className="text-xs rounded-full px-2.5 py-1 font-semibold" style={{ background: '#3A2213', color: '#F0A87C' }}>제외</button>}
-                    {isSecretary && <button onClick={() => addExcuse(m.id, '가입일')} className="text-xs rounded-full px-2.5 py-1 font-semibold inline-flex items-center gap-1" style={{ background: '#33290F', color: '#EFC94C' }}><Star size={10} fill="#EFC94C" />가입일</button>}
+                    {isSecretary && <button onClick={() => addExcuse(m.id, '가입일')} className="text-xs rounded-full px-2.5 py-1 font-semibold inline-flex items-center gap-1" style={{ background: '#33290F', color: '#EFC94C' }}><Star size={10} fill="#EFC94C" />가입</button>}
                   </div>
                 )}
               </div>
